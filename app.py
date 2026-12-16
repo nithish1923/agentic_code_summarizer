@@ -2,6 +2,9 @@ import streamlit as st
 import zipfile
 import tempfile
 import os
+import stat
+import shutil
+from pathlib import Path
 from io import BytesIO
 from engine_openai import (
     generate_all_summaries,
@@ -13,6 +16,42 @@ from engine_openai import (
 )
 from markdown2 import markdown
 from xhtml2pdf import pisa
+
+
+
+MAX_ARCHIVE_FILES = 1000
+MAX_ARCHIVE_UNCOMPRESSED_BYTES = 50 * 1024 * 1024
+
+
+def extract_zip_safely(zip_ref, destination):
+    """Extract a ZIP while blocking path traversal, symlinks and oversized archives."""
+    root = Path(destination).resolve()
+    entries = zip_ref.infolist()
+
+    if len(entries) > MAX_ARCHIVE_FILES:
+        raise ValueError(f"Archive contains more than {MAX_ARCHIVE_FILES} entries")
+
+    total_size = sum(entry.file_size for entry in entries)
+    if total_size > MAX_ARCHIVE_UNCOMPRESSED_BYTES:
+        raise ValueError("Archive exceeds the 50 MiB uncompressed size limit")
+
+    for entry in entries:
+        target = (root / entry.filename).resolve()
+        if os.path.commonpath([str(root), str(target)]) != str(root):
+            raise ValueError("Archive contains an unsafe file path")
+
+        unix_mode = entry.external_attr >> 16
+        if stat.S_ISLNK(unix_mode):
+            raise ValueError("Archive contains a symbolic link")
+
+        if entry.is_dir():
+            target.mkdir(parents=True, exist_ok=True)
+            continue
+
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with zip_ref.open(entry) as source, open(target, "wb") as output:
+            shutil.copyfileobj(source, output)
+
 
 # --- Page Configuration ---
 st.set_page_config(page_title="CodeWhisperer 🤖", layout="wide")
@@ -82,22 +121,27 @@ if pasted_code and not uploaded_file:
 # --- If ZIP Codebase is Uploaded ---
 elif uploaded_file:
     with tempfile.TemporaryDirectory() as temp_dir:
-        zip_path = os.path.join(temp_dir, uploaded_file.name)
+        zip_path = os.path.join(temp_dir, "uploaded_codebase.zip")
         with open(zip_path, "wb") as f:
             f.write(uploaded_file.getbuffer())
 
         try:
+            extraction_dir = os.path.join(temp_dir, "extracted")
+            os.makedirs(extraction_dir, exist_ok=True)
             with zipfile.ZipFile(zip_path, 'r') as zip_ref:
-                zip_ref.extractall(temp_dir)
+                extract_zip_safely(zip_ref, extraction_dir)
         except zipfile.BadZipFile:
             st.error("❌ Uploaded file is not a valid ZIP archive.")
             st.stop()
         except EOFError:
             st.error("❌ ZIP file is corrupted or incomplete. Please re-upload a valid .zip file.")
             st.stop()
+        except (ValueError, OSError, RuntimeError) as exc:
+            st.error(f"❌ ZIP extraction failed: {exc}")
+            st.stop()
 
         with st.spinner("Processing uploaded CodeBase..."):
-            summaries = generate_all_summaries(temp_dir)
+            summaries = generate_all_summaries(extraction_dir)
             for file_name, lang, summary in summaries:
                 st.markdown(f"### 🧠 {file_name} ({lang})\n\n{summary}", unsafe_allow_html=True)
 
